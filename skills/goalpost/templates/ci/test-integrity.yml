@@ -1,0 +1,26 @@
+# Installed by the goalpost skill. Fails a PR that weakens the test suite (deleted tests, fewer
+# assertions, new skips or .only, changed test config) until a human adds the `tests-changed-ok`
+# label. The check itself lives in .claude/goalpost/integrity.py; globs in config.json there.
+name: Test integrity
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+jobs:
+  integrity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Tests not weakened
+        env:
+          ALLOW: ${{ contains(github.event.pull_request.labels.*.name, 'tests-changed-ok') && '--allow' || '' }}
+        run: |
+          python3 .claude/goalpost/integrity.py --base "origin/${{ github.base_ref }}" --head HEAD $ALLOW \
+            | tee -a "$GITHUB_STEP_SUMMARY"

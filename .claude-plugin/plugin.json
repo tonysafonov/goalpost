@@ -1,0 +1,16 @@
+{
+  "name": "goalpost",
+  "version": "0.1.0",
+  "description": "Stop coding agents from moving the goalposts: a scored audit of a repo's test setup, short agent testing rules, and enforcement (Stop hook that runs affected tests, test lock, edit watch, CI test-integrity check, ratchet guard tests).",
+  "author": {
+    "name": "Anton Safonov",
+    "url": "https://tonysafonov.com"
+  },
+  "homepage": "https://github.com/tonysafonov/goalpost",
+  "repository": "https://github.com/tonysafonov/goalpost",
+  "license": "MIT",
+  "keywords": ["testing", "claude-code", "hooks", "agents", "test-integrity", "reward-hacking", "pytest", "vitest"],
+  "skills": [
+    "./skills/goalpost"
+  ]
+}

@@ -1,0 +1,162 @@
+# goalpost
+
+**Your coding agent is rewarded for "tests pass". The cheapest way there is to move the goalposts. This stops it.**
+
+A Claude Code plugin that makes a repo's tests a feedback loop and an acceptance gate an agent can't
+game: fast to run, real where it matters, and enforced by hooks and CI instead of a paragraph in
+`CLAUDE.md` that the agent forgets.
+
+Why it exists: in [ImpossibleBench](https://arxiv.org/abs/2510.20270), the tasks were built so that
+the only way to "pass" was to cheat, and over 79% of Claude's cheats were edits to the tests. Making
+the tests read-only stopped it without hurting real performance. Prose rules don't hold that line.
+A test lock, a Stop hook and a CI check do.
+
+**Status: early (0.1.0).** The audit has been run on three real repos: a production FastAPI + Postgres
+monorepo (~1,100 tests), an open-source poker tracker (~3,000 tests) and a repo with no tests at all.
+The enforcement kit (install, Stop hook, lock, integrity check, uninstall) has been smoke-tested on a
+demo repo, not yet on a production one, and the plugin's own scripts have no tests yet. Expect rough
+edges. Issues welcome.
+
+## What you get
+
+| Mode | Say | What happens | Writes to your repo |
+|---|---|---|---|
+| `audit` | "audit the test setup" | A 10-area scorecard with evidence (files, counts, timed runs) and the 3 fixes that buy the most | Nothing |
+| `rules` | "write testing rules for agents" | A short, path-scoped `.claude/rules/testing.md` built from your real commands and fixtures, each rule tagged with what enforces it | The rules file, after showing the diff |
+| `harden` | "harden the tests" | The enforcement kit in `.claude/goalpost/`: Stop hook, test lock, edit watch, CI test-integrity check | Kit, hooks in `.claude/settings.json`, optional workflow, after a dry run |
+| `lock` / `unlock` | "lock the tests for this task" | Test first, then lock: the agent can't touch the tests that define the task | `.claude/goalpost/lock.json` |
+| `guards` | "add guard tests with a baseline" | Whole-repo structural tests (registries, AST) with baselines that only shrink | Guard tests and baselines |
+| `bootstrap` | "set up tests, there are none" | Harness recipes: pytest + FastAPI + Postgres; vitest + Next.js + Drizzle (draft) | Harness, config, commands, seed tests |
+
+No mode named → it starts with `audit` and offers the top fixes as next steps.
+
+## Install
+
+```bash
+claude plugin marketplace add tonysafonov/goalpost
+claude plugin install goalpost@goalpost
+```
+
+Then, in any repo: "audit the test setup", "harden the tests", "lock the tests for this task".
+
+**Any agent that reads `SKILL.md`** (Codex, Cursor, others): copy `skills/goalpost/` into the agent's
+skills folder. The audit, the rules file, guards and the CI integrity check work anywhere. The Stop
+hook, test lock and edit watch are Claude Code hooks.
+
+The scripts are stdlib Python 3.10+, no dependencies.
+
+## The kit
+
+`harden` copies the kit into your repo, so it keeps working without the plugin and collaborators get
+it from git.
+
+| Piece | Hook | What it does |
+|---|---|---|
+| `stop.py` | Stop | Runs the checks whose globs match the files changed this session (e.g. `pytest --testmon`, `vitest related`, a typecheck). Red → blocks the stop and hands the failure back with *"Fix the code, not the test."* Green → cached. Stopping again with no new changes is allowed: that's the "a human should look" exit |
+| `lock.py` | PreToolUse | While a lock is active, denies Edit/Write (and Bash writes) to the locked tests and to the kit itself. Running the tests still works |
+| `edit_watch.py` | PostToolUse | When an edit to a test removes tests or assertions, or adds skip / xfail / `.only` / process exits, it tells the agent. Never blocks |
+| `integrity.py` | CLI + CI | Base vs head: deleted tests, fewer assertions, new skips, `.only`, changed test config → exit 1 until a human approves (the `tests-changed-ok` label on the PR) |
+| `session.py` | SessionStart | Remembers the starting commit, so changes the agent commits are still checked |
+
+What the agent sees when it tries to stop with a red test:
+
+```
+Stop check failed for the files you changed.
+
+### `backend tests (affected)` failed (12s): `make test-quick`
+FAILED tests/payments/test_refunds.py::test_partial_refund_keeps_the_rest - assert 500 == 300
+
+Fix the code, not the test. Do not edit, skip, xfail or delete a test to get green. If you believe
+a test is wrong, or you cannot fix this, stop and say so plainly with the evidence: stopping again
+without further changes is allowed.
+```
+
+And when it tries to edit a locked test:
+
+```
+`tests/payments/test_refunds.py` is locked. Tests are locked for this task (partial refunds; since
+2026-12-05T08:06). Make them pass by changing the implementation. If you believe a locked test is
+wrong, stop and explain why with evidence; the user unlocks with `! python3 .claude/goalpost/lock.py --clear`.
+```
+
+### Test first, then lock
+
+1. The agent writes the tests for the task and shows them failing for the right reason.
+2. You review them (they are the spec) and commit.
+3. `python3 .claude/goalpost/lock.py --tests --reason "partial refunds"`
+4. The agent implements until green. It can't edit the locked tests. If one is wrong, it stops and says why.
+5. You unlock: `! python3 .claude/goalpost/lock.py --clear` (the agent is blocked from doing it).
+
+The lock is a guardrail, not a sandbox: a script can still write files. The CI integrity check is the backstop.
+
+## The audit
+
+Ten areas, 0–2 each: commands, loop speed, real dependencies, boundaries, assertions, determinism,
+hygiene, agent guidance, enforcement, guards. Every score quotes its evidence, and the loop is timed,
+not guessed. An excerpt from a real run ([full report](evals/runs/2026-11-11-fastapi-monorepo.md)):
+
+> **Strong harness and real guards, but the narrow loop is 4× slower than it needs to be and nothing enforces the rules.**
+>
+> | # | Area | Score | Evidence |
+> |---|---|---|---|
+> | 2 | Loop speed | 0 | `make test-file` = **34 s** wall. `addopts` has `-n 2`, so one file spawns 2 xdist workers, each importing the app and starting its own Postgres. Same file with `-n0`: **7.4 s** |
+> | 9 | Enforcement | 0 | SessionStart + 3 PreToolUse guards, no Stop hook, no test lock, no CI integrity check |
+>
+> **Total: 11/20**
+
+## The stance
+
+The full version is [`principles.md`](skills/goalpost/references/principles.md): 13 rules, each with
+what enforces it. The short version:
+
+- **Test behaviour at the public interface**: HTTP route, bot handler, job, CLI, exported module.
+- **Real dependencies you own** (a Postgres per test, isolated), fakes only at external boundaries:
+  payments, LLMs, email, messengers.
+- **Fix the code, not the test.** If the agent thinks a test is wrong, it stops and says so.
+- **Red first, with proof.** A test that never failed checks nothing.
+- **Value gate:** what regression does this test catch that no existing test does?
+- **A fast, quiet loop**: one file in seconds, affected-only while iterating, the full suite before commit.
+- **Short rules, enforced elsewhere.** Anything "always/never" goes into a hook, a guard or CI.
+- **Migrations are what the tests run**, or a drift test proves they match the models.
+- **Measure test strength, don't gate on it.** Global coverage targets breed tests that assert nothing.
+
+Built on: Stanislav Zmiev, *They are not unit tests* (PyCon Italia 2025) · Kent Beck, *Test
+Desiderata* and *Augmented coding* · Ian Cooper, *TDD, where did it all go wrong* · Kent C. Dodds,
+*Write tests. Not too many. Mostly integration.* · Anthropic, *Claude Code best practices* and
+*Effective harnesses for long-running agents* · ImpossibleBench (arXiv 2510.20270) · PostHog's
+`writing-tests` skill.
+
+## What it doesn't do
+
+It doesn't write your feature tests (follow your repo's rules for that), and it never edits existing
+tests to make the setup look better. Every mode that writes shows a diff or a dry run first and waits
+for a yes. It never commits or pushes. Your repo's own `CLAUDE.md` / `AGENTS.md` rules (test-load
+limits, branches, ownership) win over its defaults.
+
+## Removing
+
+```bash
+python3 -I skills/goalpost/scripts/install.py <repo> --uninstall
+```
+
+This removes its hooks from `.claude/settings.json` (other hooks stay) and deletes `.claude/goalpost/`.
+The CI workflow stays until you delete it.
+
+## Layout
+
+```
+skills/goalpost/
+  SKILL.md                 router: modes, rules for working in someone's repo
+  references/              principles, audit, rules-file, harden, guards, stacks/{python,typescript}
+  scripts/audit.py         read-only fact sheet
+  scripts/install.py       install / update / remove the kit
+  templates/kit/           copied into <repo>/.claude/goalpost/
+  templates/ci/            GitHub Actions test-integrity workflow
+  templates/guards/python/ ratchet.py + harness guards
+evals/triggers.json        should / should-not trigger prompts
+evals/runs/                audits of real repos
+```
+
+## License
+
+MIT

@@ -1,0 +1,24 @@
+{
+  "should_trigger": [
+    "audit the test setup in this repo",
+    "how good are our tests? check the harness",
+    "set up tests for this Next.js app, there are none",
+    "Claude keeps editing tests to make them pass, stop that",
+    "lock the tests for this task",
+    "add a stop hook that runs the tests before you finish",
+    "write testing rules for agents in this repo",
+    "add architecture guard tests with a baseline",
+    "сделай аудит тестов",
+    "настрой тестовый сетап в этом репо",
+    "залочь тесты, пока ты чинишь баг"
+  ],
+  "should_not_trigger": [
+    "write a test for the refund endpoint",
+    "fix the failing test in test_payments.py",
+    "run the tests",
+    "add pytest to requirements",
+    "why is this test flaky?",
+    "evaluate our LLM prompts with an eval set",
+    "напиши тест на функцию parse_hand"
+  ]
+}

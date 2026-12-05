@@ -1,0 +1,14 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "goalpost",
+  "description": "goalpost: tests your coding agent can't game",
+  "owner": {"name": "Anton Safonov", "url": "https://tonysafonov.com"},
+  "plugins": [
+    {
+      "name": "goalpost",
+      "description": "Audit, harden and bootstrap a repo's test setup for agentic development",
+      "source": "./",
+      "category": "development"
+    }
+  ]
+}
