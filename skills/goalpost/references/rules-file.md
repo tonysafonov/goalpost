@@ -18,7 +18,7 @@ overview, no philosophy essay, nothing the agent can read from the code in one s
   and `test.extend` fixtures.
 - Mock boundaries: the external systems the code calls (payment, LLM, messaging, email, analytics,
   third-party HTTP), and the fixture or fake for each.
-- Markers / categories the repo uses, and their meaning.
+- Markers / categories the repo uses, and their meaning. Inherited contract suites (`Base…Tests`) and the fixtures each needs.
 - Real gotchas: from the existing rules, CLAUDE.md, regression-test docstrings, and failures you
   saw while timing the suite.
 - Which rules are enforced: hooks installed by `harden`, guards, CI jobs.
@@ -40,6 +40,8 @@ paths:
 ## What to write
 - Default: drive the public interface (<client fixture / bot router / worker ctx / route handler>) against the real <DB>.
 - Mock only: <boundary list with the fixture for each>. Never mock own services or repositories.
+- Kinds (markers): `contract` (default, through the interface) · `business_logic` (service called directly: algorithms, races) · `regression` (bug repro, docstring = date, impact, root cause). [strict markers]
+- Shared contract suites: subclass `<Base…Tests>` in your folder instead of copying its tests; app-specific cases go in the subclass. [review]
 - Before a new test: name the regression it catches, check whether it is a case of the nearest existing test, and watch it fail.
 - Bugfix: reproduce with a failing test first, paste its red output, then fix. [review]
 

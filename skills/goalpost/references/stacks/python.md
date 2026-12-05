@@ -52,7 +52,13 @@ harness in its folder; share building blocks from one `testing/` module, importe
 [tool.pytest.ini_options]
 addopts = ["--strict-markers", "--strict-config", "-p", "randomly", "-q"]
 xfail_strict = true
-markers = ["slow: >1s or subprocess; deselect with -m 'not slow'"]
+markers = [
+  "contract: drives a public interface (HTTP, bot, worker job) against the real DB",
+  "business_logic: calls a service directly (algorithms, state machines, races)",
+  "regression: reproduces a real bug; docstring has date, impact, root cause",
+  "issue(id): links a regression test to its tracker issue",
+  "slow: >1s or subprocess; deselect with -m 'not slow'",
+]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "session"
 ```
@@ -71,11 +77,37 @@ test-file:   ## make test-file file=tests/x/test_y.py[::name]
 	ENV_FILE=.env.test uv run pytest $(file) -n0
 ```
 
+## Inherited contract suites (monorepos, templates, plugin APIs)
+
+When several apps implement the same interface, write its contract once and let every app prove it:
+
+```python
+# core/testing/contracts/health.py: the contract, no fixtures of its own
+class BaseHealthTests:
+    @pytest.mark.contract
+    async def test_health_returns_200(self, client: AsyncClient):
+        assert (await client.get("/health")).status_code == 200
+
+# apps/<app>/tests/contracts/test_health.py: the app proves it with its own wiring
+class TestHealth(BaseHealthTests):
+    pass
+```
+
+- The base class lives in an importable package (`core/testing/contracts/`), not under `tests/`,
+  and its name doesn't start with `Test`, so pytest only collects the subclasses.
+- Fixtures come from the subclass's folder (`client`, `authenticated_client`, `admin_client`). The
+  docstring of each base class lists the fixtures it needs.
+- Variation goes through class attributes (`MONTHLY_PRODUCT_ID = ...`) that an app overrides, never
+  through `if app == ...` inside the base.
+- An app-specific behaviour is a new test in the subclass, not an edit to the base.
+- The core package runs its own copy of the suite against a minimal stub app, so a core change that
+  breaks the contract fails before any app runs.
+
 ## Exemplary tests to seed (one per layer)
 
-1. Interface test: create data through the API or a factory, call the endpoint with the client,
+1. Contract test (`@pytest.mark.contract`): create data through the API or a factory, call the endpoint with the client,
    assert status + body with `snapshot()` and dirty-equals, and assert the side effect (row, enqueued
    job, message sent to the fake).
-2. Business-logic test: call the service directly for an algorithm or a race
+2. Business-logic test (`@pytest.mark.business_logic`): call the service directly for an algorithm or a race
    (`asyncio.gather` against a locked row).
-3. Regression test: docstring with date, impact, root cause; fails on the old code.
+3. Regression test (`@pytest.mark.regression`, `@pytest.mark.issue(N)`): docstring with date, impact, root cause; fails on the old code.

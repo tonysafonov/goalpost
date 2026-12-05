@@ -27,7 +27,7 @@ Show the report in chat. Write it to a file only if asked.
 | 1 | **Commands** | One documented command each for: one file, affected-only, full suite | People and agents call the runner by hand |
 | 2 | **Loop speed** | One file < 10 s, affected < 60 s (warm) | Minutes for any feedback |
 | 3 | **Real dependencies** | Real DB per test, isolated (rollback / clone); migrations run or drift-tested; no `make up` needed | Mocked repositories, shared mutable DB, `create_all` with no drift check |
-| 4 | **Boundaries** | Most tests drive the public interface; mocks only external systems; internal `patch()`/`vi.mock('./…')` rare and justified | Tests call internals and patch own modules |
+| 4 | **Boundaries** | Most tests drive the public interface; mocks only external systems; internal `patch()`/`vi.mock('./…')` rare and justified; test kinds named (contract / business logic / regression markers) and the mix reported; shared interfaces covered by inherited suites | Tests call internals and patch own modules; unnamed mix; the same contract copy-pasted per app |
 | 5 | **Assertions** | Values and side effects asserted; snapshots + matchers for large outputs; ~no assertion-free tests | Status-code-only tests, assertion-free tests, hand-written giant JSON |
 | 6 | **Determinism** | Random order, frozen time, network denied, `--strict-markers`/`--strict-config` (or vitest equivalents) | Order-dependent, wall clock, live network |
 | 7 | **Hygiene** | Every skip has a reason; no `.only`; no process exits in tests; tests dir covered by coverage or pruned | Silent skips, focused tests, dead fixtures |
@@ -48,6 +48,9 @@ Total /20. Say what the score means in one line ("solid harness, no enforcement"
 - `harness escapes` — child processes may exit on purpose (multiprocessing). Flag only exits in the
   test process.
 - DB hints come from conftest/test-support text: confirm by reading the fixture.
+- `inherited suite classes` > 0: check that the base classes live outside `tests/`, need only fixtures
+  the subclass folders provide, and that every app implementing the interface subclasses them. In a
+  monorepo with several apps and 0 inherited suites, look for the same contract copy-pasted per app.
 
 ## Report shape
 

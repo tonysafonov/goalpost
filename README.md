@@ -1,17 +1,25 @@
 # goalpost
 
-**Your coding agent is rewarded for "tests pass". The cheapest way there is to move the goalposts. This stops it.**
+**Tests that are fast, real, and can't be gamed by your coding agent.**
 
-A Claude Code plugin that makes a repo's tests a feedback loop and an acceptance gate an agent can't
-game: fast to run, real where it matters, and enforced by hooks and CI instead of a paragraph in
-`CLAUDE.md` that the agent forgets.
+A Claude Code plugin that makes a repo's tests a feedback loop and an acceptance gate for coding agents.
+It does two things:
 
-Why it exists: in [ImpossibleBench](https://arxiv.org/abs/2510.20270), the tasks were built so that
+1. **Builds the harness right.** Tests drive the public interface against a real database, mock only
+   external services, run in parallel with an isolated DB per test, and give feedback in seconds
+   (one file, affected-only, full suite). The approach comes from Stanislav Zmiev's talk
+   [*They are not unit tests*](https://youtu.be/Pf9LYGGDKWk) (PyCon Italia 2025) and a production
+   FastAPI + Postgres monorepo built on it.
+2. **Stops the agent from moving the goalposts.** The agent is rewarded for "tests pass", and the
+   cheapest way there is to change the test. Hooks and CI hold that line; a paragraph in `CLAUDE.md`
+   doesn't.
+
+Why the second part matters: in [ImpossibleBench](https://arxiv.org/abs/2510.20270), the tasks were built so that
 the only way to "pass" was to cheat, and over 79% of Claude's cheats were edits to the tests. Making
 the tests read-only stopped it without hurting real performance. Prose rules don't hold that line.
 A test lock, a Stop hook and a CI check do.
 
-**Status: early (0.1.0).** The audit has been run on three real repos: a production FastAPI + Postgres
+**Status: early (0.1.1).** The audit has been run on three real repos: a production FastAPI + Postgres
 monorepo (~1,100 tests), an open-source poker tracker (~3,000 tests) and a repo with no tests at all.
 The enforcement kit (install, Stop hook, lock, integrity check, uninstall) has been smoke-tested on a
 demo repo, not yet on a production one, and the plugin's own scripts have no tests yet. Expect rough
@@ -44,6 +52,25 @@ skills folder. The audit, the rules file, guards and the CI integrity check work
 hook, test lock and edit watch are Claude Code hooks.
 
 The scripts are stdlib Python 3.10+, no dependencies.
+
+## The harness
+
+What a good setup looks like, and what `audit` scores and `bootstrap` builds:
+
+| | How |
+|---|---|
+| **A "unit" is the public interface** | HTTP route, bot handler, worker job, CLI, exported module. Not a function |
+| **Real database, isolated per test** | Postgres from testcontainers (no `make up`), a transaction rolled back after every test, migrations run once or drift-tested |
+| **Mocks only at external boundaries** | Payments, LLMs, email, messengers (VCR cassettes when there are many calls). Never your own services or repositories |
+| **Three kinds of test, named** | `contract` (the bulk, through the interface), `business_logic` (service called directly, for algorithms and races), `regression` (a real bug, written as a postmortem). Registered markers, so the mix is countable |
+| **Shared contracts as inherited suites** | In a monorepo, core writes `BasePaymentTests` once; every app proves it with `class TestPayments(BasePaymentTests): pass` and its own fixtures |
+| **Fast and parallel** | One file in seconds (no workers), affected-only with testmon while iterating, the full suite on xdist with a DB per worker before commit. Random ids, every test creates its own data |
+| **Assertions that bite** | Values and side effects, inline snapshots filled by running, dirty-equals for ids and timestamps |
+| **Guards** | Whole-repo checks over the AST or registries (every enqueued job is registered, every route has auth), with baselines that only shrink |
+
+Recipes: [`stacks/python.md`](skills/goalpost/references/stacks/python.md) (pytest + FastAPI + Postgres,
+aiogram bots, workers) and [`stacks/typescript.md`](skills/goalpost/references/stacks/typescript.md)
+(vitest + Next.js + Drizzle, draft).
 
 ## The kit
 
@@ -106,12 +133,13 @@ not guessed. An excerpt from a real run ([full report](evals/runs/2026-11-11-fas
 
 ## The stance
 
-The full version is [`principles.md`](skills/goalpost/references/principles.md): 13 rules, each with
+The full version is [`principles.md`](skills/goalpost/references/principles.md): 15 rules, each with
 what enforces it. The short version:
 
 - **Test behaviour at the public interface**: HTTP route, bot handler, job, CLI, exported module.
 - **Real dependencies you own** (a Postgres per test, isolated), fakes only at external boundaries:
   payments, LLMs, email, messengers.
+- **Name the kinds of test**: contract, business logic, regression. **Inherit shared contracts** instead of copying them.
 - **Fix the code, not the test.** If the agent thinks a test is wrong, it stops and says so.
 - **Red first, with proof.** A test that never failed checks nothing.
 - **Value gate:** what regression does this test catch that no existing test does?
