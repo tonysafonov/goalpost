@@ -47,11 +47,16 @@ No mode named → it starts with `audit` and offers the top fixes as next steps.
 ## Install
 
 ```bash
-claude plugin marketplace add tonysafonov/goalpost
-claude plugin install goalpost@goalpost
+claude plugin marketplace add tonysafonov/skills
+claude plugin install goalpost@tonysafonov
 ```
 
-Then, in any repo: "audit the test setup", "harden the tests", "lock the tests for this task".
+Then, in any repo: `/goalpost:goalpost`, or ask in plain words: "audit the test setup", "harden the
+tests", "lock the tests for this task".
+
+**Updates:** Claude Code starts third-party marketplaces with auto-update off. Turn it on in `/plugin` →
+Marketplaces → tonysafonov → Enable auto-update, or update by hand with
+`claude plugin update goalpost@tonysafonov`.
 
 **Any agent that reads `SKILL.md`** (Codex, Cursor, others): copy `skills/goalpost/` into the agent's
 skills folder. The audit, the rules file, guards and the CI integrity check work anywhere. The Stop
