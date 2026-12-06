@@ -36,6 +36,8 @@ WRITE_CMD = re.compile(
 TEST_RUN = re.compile(r"\b(?:pytest|vitest|jest|playwright|tsx\s+--test|node\s+--test|make\s+[\w-]*test[\w-]*|(?:npm|pnpm|bun|yarn)\s+(?:run\s+)?test)\b")
 INLINE_CODE = re.compile(r"\s-[ce]\s")
 REDIRECT = re.compile(r">>?\s*(['\"]?)([^\s'\";|&]+)\1")
+SEGMENTS = re.compile(r"\s*(?:&&|\|\||;|\||\n|`|\$\()\s*")
+CLEAR = re.compile(r"lock\.py\b[^;&|]*--clear")
 
 
 def load() -> dict | None:
@@ -70,9 +72,15 @@ def hook() -> None:
             rel = rel_to_root(str((root / target) if not target.startswith("/") else Path(target)), root)
             if rel and matches(rel, guarded):
                 deny(f"This command writes to locked `{rel}`. {why}")
-        if WRITE_CMD.search(cmd) and not (TEST_RUN.search(cmd) and not INLINE_CODE.search(cmd)):
-            mentioned = [t for t in re.findall(r"[\w./@{}*-]+", cmd) if "/" in t or "." in t]
-            for token in mentioned:
+        # Judge each command of a chain on its own: `make test-file x; sed -i … test_x.py` must not
+        # borrow the test-run exemption for the sed.
+        for seg in SEGMENTS.split(cmd):
+            if CLEAR.search(seg):
+                deny("Only the user can clear the test lock. Stop and ask them to run "
+                     f"`! python3 {KIT_REL}/lock.py --clear` if they agree the tests should change.")
+            if not WRITE_CMD.search(seg) or (TEST_RUN.search(seg) and not INLINE_CODE.search(seg)):
+                continue
+            for token in [t for t in re.findall(r"[\w./@{}*-]+", seg) if "/" in t or "." in t]:
                 rel = rel_to_root(str(root / token) if not token.startswith("/") else token, root)
                 if rel and (matches(rel, guarded) or rel.startswith(KIT_REL)):
                     deny(f"This command may change locked `{rel}`. {why}")

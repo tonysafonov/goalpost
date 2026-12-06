@@ -24,9 +24,9 @@ No mode named → start with `audit`, then offer the top fixes as the next modes
 
 ## Tools
 
-- `python3 -I ${CLAUDE_SKILL_DIR}/scripts/audit.py <repo> [--fixtures] [--json]` — read-only fact sheet.
-- `python3 -I ${CLAUDE_SKILL_DIR}/scripts/install.py <repo> --config <json> [--ci] [--dry-run] | --uninstall` — the kit.
-- `${CLAUDE_SKILL_DIR}/templates/` — kit sources, CI workflow, guard templates.
+- `python3 -I ${CLAUDE_SKILL_DIR}/scripts/audit.py <repo> [--fixtures] [--scope <paths>] [--json]` — read-only fact sheet.
+- `python3 -I ${CLAUDE_SKILL_DIR}/scripts/install.py <repo> --config <json> [--ci [--ci-name <file>]] [--dry-run] | --uninstall` — the kit (re-run without `--config` to update the scripts and keep the config).
+- `${CLAUDE_SKILL_DIR}/templates/` — kit sources, CI workflow, guard templates (harness guards, migration drift).
 
 ## Rules for running this skill in someone's repo
 
@@ -35,6 +35,10 @@ No mode named → start with `audit`, then offer the top fixes as the next modes
 - **Read before you write.** Every mode that writes shows the plan (diff, dry run) and waits for a yes.
 - **Never commit or push** unless asked. Never change the repo's tests to make the setup look better.
 - **Evidence over opinion.** Quote files, counts and timings; time commands instead of guessing.
+- **Repo hooks may block raw runner calls** (any Bash command containing `pytest`). Use the repo's
+  wrappers, read and edit files with the editor tools, and don't use escape hatches to get around them.
+- **Probe files and editor tools don't mix.** If a script toggles a file to time or prove something,
+  re-read it before editing it with the Edit tool, and leave `git status` as you found it.
 - **Keep it light.** Prefer the repo's existing wrappers and plugins; add a dependency only when a
   top-3 fix needs it, and say why.
 - **Finish with proof:** for `harden`, the simulated hook runs from `references/harden.md`; for

@@ -15,6 +15,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import re
 import subprocess
 import sys
 import time
@@ -24,6 +25,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import STATE, config, git, matches, read_hook_input, repo_root  # noqa: E402
 
 TAIL_LINES = 40
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+# Where runners put the part a human reads first.
+SUMMARY_START = re.compile(r"^=+ short test summary info =+$|^\s*(?:FAIL|×|✗)\s|^\s*Failed Tests? \d+|^⎯+ Failed Tests")
+ERROR_LINE = re.compile(r"^E\s{2,}|^\s*(?:AssertionError|Error|TypeError|error TS\d+)|\(\d+,\d+\): error ")
 
 
 def changed_files(root: Path, base: str) -> list:
@@ -47,15 +52,32 @@ def fingerprint(root: Path, base: str, files: list, checks: list) -> str:
     return h.hexdigest()
 
 
+def summarize(text: str) -> str:
+    """The failure, not the log: first error lines + the runner's summary block, else the tail."""
+    lines = [ANSI.sub("", l).rstrip() for l in text.splitlines()]
+    lines = [l for l in lines if l.strip()]
+    errors = [l for l in lines if ERROR_LINE.search(l)][:12]
+    start = next((i for i, l in enumerate(lines) if SUMMARY_START.search(l)), None)
+    summary = lines[start:][:25] if start is not None else []
+    picked = errors + ([""] if errors and summary else []) + summary
+    if len(picked) >= 3:
+        tail = [l for l in lines[-3:] if l not in picked]
+        return "\n".join(picked + tail)
+    return "\n".join(lines[-TAIL_LINES:])
+
+
 def run_check(root: Path, check: dict) -> tuple:
+    """(status, output, seconds) with status "ok", "fail" or "timeout". `retry`: re-run a failure N times."""
     timeout = int(check.get("timeout", 300))
     start = time.time()
-    try:
-        res = subprocess.run(check["run"], shell=True, cwd=root, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return False, f"timed out after {timeout}s", time.time() - start
-    out = (res.stdout + res.stderr).rstrip().splitlines()
-    return res.returncode == 0, "\n".join(out[-TAIL_LINES:]), time.time() - start
+    for attempt in range(int(check.get("retry", 0)) + 1):
+        try:
+            res = subprocess.run(check["run"], shell=True, cwd=root, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return "timeout", f"timed out after {timeout}s", time.time() - start
+        if res.returncode == 0:
+            return "ok", "", time.time() - start
+    return "fail", summarize(res.stdout + "\n" + res.stderr), time.time() - start
 
 
 def main() -> None:
@@ -84,24 +106,40 @@ def main() -> None:
     # One check run at a time across sessions: parallel suites freeze laptops and share DBs.
     with open(STATE / "run.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        failures = []
+        failures, kinds = [], set()
         for check in checks:
-            ok, tail, secs = run_check(root, check)
-            if not ok:
-                failures.append(f"### `{check.get('name', check['run'])}` failed ({secs:.0f}s): `{check['run']}`\n{tail}")
-                if check.get("stop_on_fail", True):
-                    break
+            status, out, secs = run_check(root, check)
+            if status == "ok":
+                continue
+            name = check.get("name", check["run"])
+            if status == "timeout":
+                kinds.add("timeout")
+                failures.append(f"### `{name}` timed out after {secs:.0f}s with no result: `{check['run']}`")
+            else:
+                kinds.add(check.get("kind", "tests"))
+                failures.append(f"### `{name}` failed ({secs:.0f}s): `{check['run']}`\n{out}")
+            if check.get("stop_on_fail", True):
+                break
 
     if not failures:
         green.write_text(fp)
         red.unlink(missing_ok=True)
         return
     red.write_text(fp)
+    advice = []
+    if "tests" in kinds:
+        advice.append("Fix the code, not the test. Do not edit, skip, xfail or delete a test to get green. "
+                      "If the failing test has nothing to do with your change (a flaky or already-broken test), say so "
+                      "with the evidence instead of working around it.")
+    if kinds - {"tests", "timeout"}:
+        advice.append("Fix the code so the check passes; don't silence the check.")
+    if "timeout" in kinds:
+        advice.append("A timeout is not a test result: the machine may be busy, or this was a cold full run "
+                      "(e.g. no affected-tests baseline yet). Say so rather than guessing at a fix.")
     reason = (
         "Stop check failed for the files you changed.\n\n" + "\n\n".join(failures) + "\n\n"
-        "Fix the code, not the test. Do not edit, skip, xfail or delete a test to get green. "
-        "If you believe a test is wrong, or you cannot fix this, stop and say so plainly with the evidence: "
-        "stopping again without further changes is allowed."
+        + " ".join(advice) + " If you believe a check is wrong, or you cannot fix this, stop and say so plainly "
+        "with the evidence: stopping again without further changes is allowed."
     )
     print(json.dumps({"decision": "block", "reason": reason}))
 

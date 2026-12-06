@@ -19,11 +19,17 @@ the only way to "pass" was to cheat, and over 79% of Claude's cheats were edits 
 the tests read-only stopped it without hurting real performance. Prose rules don't hold that line.
 A test lock, a Stop hook and a CI check do.
 
-**Status: early (0.1.1).** The audit has been run on three real repos: a production FastAPI + Postgres
-monorepo (~1,100 tests), an open-source poker tracker (~3,000 tests) and a repo with no tests at all.
-The enforcement kit (install, Stop hook, lock, integrity check, uninstall) has been smoke-tested on a
-demo repo, not yet on a production one, and the plugin's own scripts have no tests yet. Expect rough
-edges. Issues welcome.
+**Status: early (0.2.0).** Dogfooded on two real repos, with every rough edge fixed in this release
+([runs](evals/runs/)):
+
+- **A production FastAPI + Postgres monorepo** (~1,500 tests): audit, then the fixes. Score 12 → 18/20,
+  one-file runs 18.7 → ~10.5 s, migration drift test, harness guards, rules refresh, the kit installed.
+  The Stop hook caught a real flaky test on its first day.
+- **A Next.js + tRPC + Drizzle app with no tests**: `bootstrap` gave it a real-Postgres harness and three
+  seed tests in one session, without touching app code.
+
+The plugin's own scripts are tested (34 tests, CI). Not measured yet: how often the kit actually stops
+an agent from editing tests (a with/without experiment is next). Issues welcome.
 
 ## What you get
 
@@ -34,7 +40,7 @@ edges. Issues welcome.
 | `harden` | "harden the tests" | The enforcement kit in `.claude/goalpost/`: Stop hook, test lock, edit watch, CI test-integrity check | Kit, hooks in `.claude/settings.json`, optional workflow, after a dry run |
 | `lock` / `unlock` | "lock the tests for this task" | Test first, then lock: the agent can't touch the tests that define the task | `.claude/goalpost/lock.json` |
 | `guards` | "add guard tests with a baseline" | Whole-repo structural tests (registries, AST) with baselines that only shrink | Guard tests and baselines |
-| `bootstrap` | "set up tests, there are none" | Harness recipes: pytest + FastAPI + Postgres; vitest + Next.js + Drizzle (draft) | Harness, config, commands, seed tests |
+| `bootstrap` | "set up tests, there are none" | Harness recipes: pytest + FastAPI + Postgres; vitest + Next.js + tRPC + Drizzle | Harness, config, commands, seed tests |
 
 No mode named → it starts with `audit` and offers the top fixes as next steps.
 
@@ -66,11 +72,11 @@ What a good setup looks like, and what `audit` scores and `bootstrap` builds:
 | **Shared contracts as inherited suites** | In a monorepo, core writes `BasePaymentTests` once; every app proves it with `class TestPayments(BasePaymentTests): pass` and its own fixtures |
 | **Fast and parallel** | One file in seconds (no workers), affected-only with testmon while iterating, the full suite on xdist with a DB per worker before commit. Random ids, every test creates its own data |
 | **Assertions that bite** | Values and side effects, inline snapshots filled by running, dirty-equals for ids and timestamps |
-| **Guards** | Whole-repo checks over the AST or registries (every enqueued job is registered, every route has auth), with baselines that only shrink |
+| **Guards** | Whole-repo checks over the AST or registries (every enqueued job is registered, every route has auth), a migration drift test, baselines that only shrink |
 
 Recipes: [`stacks/python.md`](skills/goalpost/references/stacks/python.md) (pytest + FastAPI + Postgres,
 aiogram bots, workers) and [`stacks/typescript.md`](skills/goalpost/references/stacks/typescript.md)
-(vitest + Next.js + Drizzle, draft).
+(vitest + Next.js + tRPC + Drizzle).
 
 ## The kit
 
@@ -79,8 +85,8 @@ it from git.
 
 | Piece | Hook | What it does |
 |---|---|---|
-| `stop.py` | Stop | Runs the checks whose globs match the files changed this session (e.g. `pytest --testmon`, `vitest related`, a typecheck). Red → blocks the stop and hands the failure back with *"Fix the code, not the test."* Green → cached. Stopping again with no new changes is allowed: that's the "a human should look" exit |
-| `lock.py` | PreToolUse | While a lock is active, denies Edit/Write (and Bash writes) to the locked tests and to the kit itself. Running the tests still works |
+| `stop.py` | Stop | Runs the checks whose globs match the files changed this session (e.g. `pytest --testmon`, `vitest related`, a typecheck). Red → blocks the stop and hands back the failure (error lines + summary, not the log) with *"Fix the code, not the test."* Timeouts and typechecks get their own advice; an optional retry absorbs known flakes. Green → cached. Stopping again with no new changes is allowed: that's the "a human should look" exit |
+| `lock.py` | PreToolUse | While a lock is active, denies Edit/Write (and Bash writes) to the locked tests and to the kit itself. Running the tests still works; each command of a chain is judged on its own |
 | `edit_watch.py` | PostToolUse | When an edit to a test removes tests or assertions, or adds skip / xfail / `.only` / process exits, it tells the agent. Never blocks |
 | `integrity.py` | CLI + CI | Base vs head: deleted tests, fewer assertions, new skips, `.only`, changed test config → exit 1 until a human approves (the `tests-changed-ok` label on the PR) |
 | `session.py` | SessionStart | Remembers the starting commit, so changes the agent commits are still checked |
@@ -180,9 +186,10 @@ skills/goalpost/
   scripts/install.py       install / update / remove the kit
   templates/kit/           copied into <repo>/.claude/goalpost/
   templates/ci/            GitHub Actions test-integrity workflow
-  templates/guards/python/ ratchet.py + harness guards
+  templates/guards/python/ ratchet.py, harness guards, migrations/ (pytest-alembic drift)
+tests/                     the plugin's own tests (pytest)
 evals/triggers.json        should / should-not trigger prompts
-evals/runs/                audits of real repos
+evals/runs/                audits and dogfood runs on real repos (anonymized)
 ```
 
 ## License

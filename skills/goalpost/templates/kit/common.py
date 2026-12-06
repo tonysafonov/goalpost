@@ -109,7 +109,7 @@ def rel_to_root(path: str, root: Path) -> str | None:
 # ---------------------------------------------------------------- test-file statistics
 
 PY_TEST = re.compile(r"^\s*(?:async\s+)?def\s+test\w*\s*\(", re.M)
-TS_TEST = re.compile(r"^\s*(?:it|test)(?:\.(?:each\(.*?\)|concurrent|sequential|fails))?\s*\(", re.M)
+TS_TEST = re.compile(r"^\s*(?:it|test)(?:\.(?:each\(.*?\)|concurrent|sequential|fails|only|skip|todo))?\s*\(", re.M)
 PY_ASSERT = re.compile(r"^\s*assert\b|\bpytest\.(?:raises|warns)\(|\.assert_\w+\(|\bsnapshot\(", re.M)
 TS_ASSERT = re.compile(r"\bexpect(?:\.\w+)?\(|\bassert[\w.]*\(")
 PY_SKIP = re.compile(r"pytest\.mark\.(?:skip|skipif|xfail)\b|pytest\.(?:skip|xfail)\(")

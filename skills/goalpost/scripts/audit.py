@@ -26,7 +26,7 @@ PY_PLUGINS = [
     "pytest-xdist", "pytest-testmon", "pytest-randomly", "pytest-asyncio", "anyio", "testcontainers",
     "inline-snapshot", "dirty-equals", "syrupy", "vcrpy", "pytest-recording", "respx", "hypothesis",
     "schemathesis", "mutmut", "cosmic-ray", "freezegun", "time-machine", "polyfactory", "factory-boy",
-    "import-linter", "pytest-alembic", "blockbuster", "pytest-cov", "coverage", "pytest-timeout",
+    "import-linter", "pytest-alembic", "blockbuster", "pytest-cov", "coverage", "pytest-timeout", "pytest-socket",
 ]
 TS_PLUGINS = [
     "vitest", "jest", "@playwright/test", "playwright", "@testing-library/react", "msw", "nock",
@@ -42,6 +42,7 @@ DB_HINTS = {
     "sqlite": r"sqlite",
     "duckdb": r"duckdb",
     "rollback per test": r"\.rollback\(|begin_nested|SAVEPOINT|savepoint",
+    "migration drift test": r"pytest_alembic|test_model_definitions_match_ddl|BaseMigrationTests|alembic_runner|alembic check|drizzle-kit check",
     "template database": r"TEMPLATE\s",
     "docker compose": r"docker[- ]compose",
 }
@@ -133,7 +134,10 @@ def is_testing_module(mod: str) -> bool:
     return bool({"tests", "test", "testing", "conftest"} & set(mod.split(".")))
 
 
-ASSERTISH = re.compile(r"assert|raises|expect|snapshot|verify|check|warns", re.I)
+ASSERTISH = re.compile(r"assert|raises|expect|snapshot|verify|check|warns|enforce", re.I)
+GENERIC_MARKERS = {"parametrize", "asyncio", "anyio", "usefixtures", "skip", "skipif", "xfail", "filterwarnings",
+                   "timeout", "slow", "django_db", "issue", "flaky", "order", "dependency"}
+MARK_RX = re.compile(r"pytest\.mark\.(\w+)")
 
 
 def has_assertion(fn: ast.AST) -> bool:
@@ -152,59 +156,127 @@ def has_assertion(fn: ast.AST) -> bool:
     return False
 
 
-def scan_py_test(text: str, pkgs: set[str]) -> dict:
+def strip_comments(text: str) -> str:
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+
+
+def base_suites(root: Path, files: list[str]) -> dict:
+    """Classes that hold test methods but aren't collected themselves (`Base…Tests`): name -> info."""
+    found = {}
+    for f in files:
+        if not f.endswith(".py"):
+            continue
+        text = read(root, f)
+        if "def test" not in text or "class " not in text:
+            continue
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            continue
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef) and not node.name.startswith("Test"):
+                n = sum(isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and m.name.startswith("test") for m in node.body)
+                if n:
+                    found[node.name] = {"file": f, "tests": n, "subclassed_in": []}
+    return found
+
+
+def scan_py_test(text: str, pkgs: set[str], kinds: set[str] | None = None, bases: dict | None = None, rel: str = "") -> dict:
+    kinds, bases = kinds or set(), bases if bases is not None else {}
     res = {"tests": 0, "no_assert": [], "inherited_suites": 0, "internal_imports": Counter(), "markers": Counter(),
-           "skips": 0, "patch_internal": 0, "patch_other": 0, "escapes": 0, "snapshot": 0, "dirty_equals": 0}
+           "kinds": Counter(), "unmarked": 0, "skips": 0, "patch_internal": 0, "patch_other": 0, "patch_targets": Counter(),
+           "escapes": 0, "snapshot": 0, "dirty_equals": 0, "time_freeze": 0, "wall_clock": 0, "module_skipped": False}
     try:
         tree = ast.parse(text)
     except SyntaxError:
         return res
 
-    def visit_funcs(body, in_class=False):
+    def marks(decorators) -> set:
+        return {m for d in decorators for m in MARK_RX.findall(ast.unparse(d))}
+
+    module_marks = set()
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "pytestmark" for t in node.targets):
+            src = ast.unparse(node.value)
+            module_marks |= set(MARK_RX.findall(src))
+            res["module_skipped"] = bool(re.search(r"pytest\.mark\.skip\b(?!if)", src))
+
+    def count_test(fn, inherited: set):
+        res["tests"] += 1
+        if not has_assertion(fn):
+            res["no_assert"].append(fn.name)
+        if kinds:
+            got = (marks(fn.decorator_list) | inherited) & kinds
+            res["kinds"].update(got)
+            res["unmarked"] += not got
+
+    def visit(body, inherited: set):
         for node in body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
-                res["tests"] += 1
-                if not has_assertion(node):
-                    res["no_assert"].append(node.name)
+                count_test(node, inherited)
             elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
-                own = [n for n in node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test")]
-                if node.bases and not own:
+                base_names = {b.id if isinstance(b, ast.Name) else b.attr if isinstance(b, ast.Attribute) else "" for b in node.bases}
+                for b in base_names & set(bases):
                     res["inherited_suites"] += 1
-                visit_funcs(node.body, True)
+                    bases[b]["subclassed_in"].append(rel)
+                visit(node.body, inherited | marks(node.decorator_list))
 
-    visit_funcs(tree.body)
+    visit(tree.body, module_marks)
+    own_names = set()
     for node in ast.walk(tree):
         mods = []
         if isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
             mods = [node.module]
+            if node.module.split(".")[0] in pkgs and not is_testing_module(node.module):
+                own_names |= {a.asname or a.name for a in node.names}
         elif isinstance(node, ast.Import):
             mods = [a.name for a in node.names]
         for m in mods:
             if m.split(".")[0] in pkgs and not is_testing_module(m):
                 res["internal_imports"][".".join(m.split(".")[:2])] += 1
-    res["markers"].update(re.findall(r"pytest\.mark\.(\w+)", text))
+    res["markers"].update(MARK_RX.findall(text))
     res["skips"] = len(re.findall(r"pytest\.mark\.(skip|skipif|xfail)\b|pytest\.(skip|xfail)\(", text))
-    for target in re.findall(r"""patch(?:\.object)?\(\s*['"]([\w.]+)""", text):
-        if target.split(".")[0] in pkgs:
+    # Mocks of own code: patch("pkg.x"), patch.object(Own, ...), monkeypatch.setattr(Own / "pkg.x", ...)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not node.args:
+            continue
+        fname = ast.unparse(node.func)
+        if not re.search(r"(^|\.)(patch|patch\.object|setattr)$", fname) or (fname.endswith("setattr") and "monkeypatch" not in fname):
+            continue
+        first = node.args[0]
+        if isinstance(first, ast.Constant) and isinstance(first.value, str):
+            target, own = first.value, first.value.split(".")[0] in pkgs
+        else:
+            target = ast.unparse(first)
+            own = target.split(".")[0] in own_names
+        if own:
             res["patch_internal"] += 1
+            attr = node.args[1].value if len(node.args) > 1 and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str) else None
+            res["patch_targets"][f"{target}.{attr}" if attr and not isinstance(first, ast.Constant) else target] += 1
         else:
             res["patch_other"] += 1
-    res["escapes"] = len(re.findall(r"\bsys\.exit\(|\bos\._exit\(|pytest_runtest_makereport", text))
+    if "/guards/" not in f"/{rel}":
+        res["escapes"] = len(re.findall(r"\bsys\.exit\(|\bos\._exit\(|pytest_runtest_makereport", text))
     res["snapshot"] = len(re.findall(r"\bsnapshot\(", text))
     res["dirty_equals"] = len(re.findall(r"dirty_equals|\bIs(Int|Str|Now|UUID|List|Dict|Datetime|PartialDict)\b", text))
+    res["time_freeze"] = len(re.findall(r"freeze_time|time_machine\.travel|\btime_machine\b|freeze_\w*time", text))
+    res["wall_clock"] = len(re.findall(r"\b(?:datetime|date)\.(?:now|utcnow|today)\(|\btime\.time\(", text))
     return res
 
 
-def python_projects(root: Path, files: list[str]) -> list[dict]:
+def python_projects(root: Path, files: list[str], bases: dict | None = None, scope: list[str] | None = None) -> list[dict]:
     roots = sorted({str(Path(f).parent) if str(Path(f).parent) != "." else "" for f in files
                     if Path(f).name in {"pyproject.toml", "pytest.ini", "setup.cfg"}})
     test_files = [f for f in files if PY_TEST_FILE.search(f)]
     if not roots and test_files:
         roots = [""]
     projects = []
+    bases = bases if bases is not None else {}
     for proj in roots:
+        if scope and not any(proj == sc or proj.startswith(sc + "/") or (proj and sc.startswith(proj + "/")) for sc in scope):
+            continue
         mine = [f for f in test_files if nearest_root(f, roots) == proj]
-        cfg_text = {n: read(root, f"{proj}/{n}" if proj else n) for n in ("pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini")}
+        cfg_text = {n: strip_comments(read(root, f"{proj}/{n}" if proj else n)) for n in ("pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini")}
         pytest_cfg, cfg_src = None, None
         for name, header in (("pytest.ini", "pytest"), ("pyproject.toml", "tool.pytest.ini_options"),
                              ("pyproject.toml", "tool.pytest"), ("setup.cfg", "tool:pytest"), ("tox.ini", "pytest")):
@@ -217,12 +289,19 @@ def python_projects(root: Path, files: list[str]) -> list[dict]:
         deps_text = cfg_text["pyproject.toml"] + "".join(read(root, f) for f in files
                                                          if nearest_root(f, roots) == proj and re.search(r"requirements[^/]*\.(txt|in)$", f))
         pkgs = own_packages(root, proj, files)
+        cfg = pytest_cfg or ""
+        mm = re.search(r"markers\s*=\s*(.*?)(?=^\S|\Z)", cfg, re.S | re.M)
+        registered = re.findall(r"^\s*['\"]?(\w+)\s*(?:\(|:)", mm.group(1), re.M) if mm else []
+        kinds = set(registered) - GENERIC_MARKERS
         agg = {"tests": 0, "no_assert": [], "inherited_suites": 0, "internal_imports": Counter(), "markers": Counter(),
-               "skips": 0, "patch_internal": 0, "patch_other": 0, "escapes": 0, "snapshot": 0, "dirty_equals": 0}
-        files_importing_internals = 0
+               "kinds": Counter(), "unmarked": 0, "skips": 0, "patch_internal": 0, "patch_other": 0, "patch_targets": Counter(),
+               "escapes": 0, "snapshot": 0, "dirty_equals": 0, "time_freeze": 0, "wall_clock": 0}
+        files_importing_internals, module_skipped = 0, []
         for f in mine:
-            r = scan_py_test(read(root, f), pkgs)
+            r = scan_py_test(read(root, f), pkgs, kinds, bases, f)
             files_importing_internals += bool(r["internal_imports"])
+            if r.pop("module_skipped"):
+                module_skipped.append(f)
             for k, v in r.items():
                 if k == "no_assert":
                     agg[k].extend(f"{f}::{n}" for n in v)
@@ -234,7 +313,8 @@ def python_projects(root: Path, files: list[str]) -> list[dict]:
                    and (Path(f).name == "conftest.py" or "/tests/" in f"/{f}" or "/testing/" in f"/{f}")]
         support_text = "\n".join(read(root, f) for f in support[:400])
         cov = ini_section(cfg_text["pyproject.toml"], "tool.coverage.run") or read(root, f"{proj}/.coveragerc" if proj else ".coveragerc")
-        cfg = pytest_cfg or ""
+        testpaths = re.findall(r"['\"]([^'\"]+)['\"]", (re.search(r"testpaths\s*=\s*(\[[^\]]*\]|[^\n]*)", cfg) or [None, ""])[1] or "")
+        outside = [t for t in testpaths if t.startswith("..")]
         projects.append({
             "root": proj or ".", "packages": sorted(pkgs), "pytest_config": cfg_src,
             "flags": {
@@ -247,7 +327,9 @@ def python_projects(root: Path, files: list[str]) -> list[dict]:
                 "coverage_config": bool(cov) or "--cov" in cfg,
                 "coverage_omits_tests": bool(re.search(r"omit[^\n]*\n?[^\[]*tests", cov or "")),
             },
-            "registered_markers": re.findall(r"^\s*['\"]?(\w+)\s*(?:\(|:)", ini_section("[m]\n" + (re.search(r"markers\s*=\s*(.*?)(?=^\S|\Z)", cfg, re.S | re.M).group(1) if re.search(r"markers\s*=", cfg) else ""), "m") or "", re.M),
+            "registered_markers": registered, "kind_markers": sorted(kinds),
+            "kind_counts": dict(agg["kinds"]), "unmarked_tests": agg["unmarked"] if kinds else None,
+            "testpaths_outside_root": outside,
             "plugins": [p for p in PY_PLUGINS if re.search(rf"['\"\s]{re.escape(p)}([<>=~!\[\s'\";]|$)", deps_text, re.M | re.I)],
             "test_files": len(mine), "tests": agg["tests"], "inherited_suites": agg["inherited_suites"],
             "marker_usage": dict(agg["markers"].most_common()), "skips": agg["skips"],
@@ -255,6 +337,8 @@ def python_projects(root: Path, files: list[str]) -> list[dict]:
             "files_importing_internals": files_importing_internals,
             "internal_import_top": dict(agg["internal_imports"].most_common(8)),
             "patch_internal": agg["patch_internal"], "patch_other": agg["patch_other"],
+            "patch_internal_top": dict(agg["patch_targets"].most_common(10)),
+            "module_skipped_files": module_skipped, "time_freeze_uses": agg["time_freeze"], "wall_clock_calls": agg["wall_clock"],
             "harness_escapes": agg["escapes"], "snapshot_calls": agg["snapshot"], "dirty_equals_uses": agg["dirty_equals"],
             "db_hints": [k for k, rx in DB_HINTS.items() if re.search(rx, support_text)],
             "conftests": [f for f in support if f.endswith("conftest.py")],
@@ -265,7 +349,7 @@ def python_projects(root: Path, files: list[str]) -> list[dict]:
 
 # ---------------------------------------------------------------- TypeScript / JS
 
-TS_TEST_CALL = re.compile(r"^\s*(?:it|test)(?:\.(?:each\(.*?\)|concurrent|sequential|fails))?\s*\(", re.M)
+TS_TEST_CALL = re.compile(r"^\s*(?:it|test)(?:\.(?:each\(.*?\)|concurrent|sequential|fails|only|skip|todo))?\s*\(", re.M)
 
 
 def node_projects(root: Path, files: list[str]) -> list[dict]:
@@ -372,11 +456,14 @@ def agent_setup(root: Path, files: list[str]) -> dict:
 
 
 def commands(root: Path, files: list[str]) -> dict:
+    """Make targets with "test" in the name -> the runner command in their recipe (if any)."""
     targets = {}
     for f in files:
         if re.search(r"(^|/)Makefile[^/]*$|\.mk$", f) and f.count("/") <= 2:
-            for t in re.findall(r"^([A-Za-z0-9_.-]*test[A-Za-z0-9_.-]*)\s*:", read(root, f), re.M):
-                targets.setdefault(f, []).append(t)
+            text = read(root, f)
+            for m in re.finditer(r"^([A-Za-z0-9_.-]*test[A-Za-z0-9_.-]*)\s*:[^\n]*\n((?:\t[^\n]*\n?)*)", text, re.M):
+                run = next((l.strip().lstrip("@") for l in m.group(2).splitlines() if re.search(r"pytest|vitest|jest|playwright", l)), "")
+                targets.setdefault(f, {})[m.group(1)] = run
     return targets
 
 
@@ -444,18 +531,25 @@ def to_markdown(r: dict) -> str:
         f = p["flags"]
         out += [f"## Python project `{p['root']}`", "",
                 f"- pytest config: {p['pytest_config'] or '— none'}; own packages: {', '.join(p['packages']) or '—'}",
-                f"- tests: **{p['tests']}** functions in {p['test_files']} files, {p['inherited_suites']} inherited suite classes",
-                f"- markers used: {p['marker_usage'] or '—'}; registered: {p['registered_markers'] or '—'}",
+                f"- tests: **{p['tests']}** functions in {p['test_files']} files (static count; inherited suites add more at collection), {p['inherited_suites']} classes subclass a base suite",
+                f"- markers registered: {p['registered_markers'] or '—'}; test kinds by test: {p['kind_counts'] or '—'}"
+                + (f"; **unmarked: {p['unmarked_tests']}**" if p['unmarked_tests'] is not None else "; no kind markers registered"),
                 f"- flags: " + ", ".join(f"{k}={'yes' if v else 'no'}" for k, v in f.items()),
                 f"- plugins: {', '.join(p['plugins']) or '—'}",
                 f"- DB hints (conftest/tests): {', '.join(p['db_hints']) or '—'}",
                 f"- files importing own code (non-test modules): {p['files_importing_internals']}/{p['test_files']}; top: {p['internal_import_top'] or '—'}",
-                f"- patch() targets: {p['patch_internal']} own-code, {p['patch_other']} other",
-                f"- skips/xfails: {p['skips']}; harness escapes (sys.exit/os._exit/report hooks): {p['harness_escapes']}",
+                f"- mocks (patch / patch.object / monkeypatch.setattr): {p['patch_internal']} own-code, {p['patch_other']} other; own-code targets: {p['patch_internal_top'] or '—'}",
+                f"- skips/xfails: {p['skips']}; whole-module skips: {p['module_skipped_files'] or '—'}; harness escapes (sys.exit/os._exit/report hooks, guards excluded): {p['harness_escapes']}",
+                f"- determinism: time-freeze uses {p['time_freeze_uses']}, wall-clock calls in tests {p['wall_clock_calls']}",
                 f"- inline-snapshot calls: {p['snapshot_calls']}; dirty-equals uses: {p['dirty_equals_uses']}",
                 f"- tests with no visible assertion: {len(p['no_visible_assert'])}" + (f" (e.g. {', '.join(p['no_visible_assert'][:5])})" if p['no_visible_assert'] else ""),
                 f"- static guard tests: {len(p['static_guard_tests'])} {p['static_guard_tests'][:6] if p['static_guard_tests'] else ''}",
-                f"- conftests: {len(p['conftests'])}", ""]
+                f"- conftests: {len(p['conftests'])}",
+                *([f"- **testmon blind spot:** `testpaths` reaches outside `{p['root']}` ({', '.join(p['testpaths_outside_root'])}); pytest-testmon only tracks files under its rootdir, so a change there selects no tests"]
+                  if p['testpaths_outside_root'] and 'pytest-testmon' in p['plugins'] else []),
+                *([f"- **xdist in addopts:** every run starts workers unless the command passes `-n0`; single-file/affected targets without it: "
+                   + (", ".join(f"`{t}`" for mk, ts in r['commands'].items() for t, run in ts.items() if run and ('file' in t or 'quick' in t) and '-n' not in run) or "none")]
+                  if p['flags']['xdist_in_addopts'] else []), ""]
     for p in [p for p in r["node"] if p["test_files"]]:
         out += [f"## JS/TS project `{p['root']}` ({p['name']})", "",
                 f"- test scripts: {p['test_scripts'] or '—'}; configs: {p['configs'] or '—'}",
@@ -470,9 +564,14 @@ def to_markdown(r: dict) -> str:
             f"- hooks: " + (", ".join(f"{ev}({len(hs)})" for ev, hs in a["hooks"].items()) or "none"),
             f"- Stop hook: {'yes' if a['stop_hook'] else 'no'}; test lock: {'yes' if a['test_lock_hook'] else 'no'}; goalpost kit installed: {'yes' if a['goalpost_kit'] else 'no'}", "",
             "## Commands and CI", "",
-            *[f"- `{k}`: {', '.join(v)}" for k, v in r["commands"].items()],
+            *[f"- `{k}`: " + "; ".join(f"`{t}`" + (f" → `{run[:90]}`" if run else "") for t, run in v.items()) for k, v in r["commands"].items()],
             *[f"- `{k}`: {', '.join(v)}" for k, v in r["ci"].items()], "",
             "## Guards", "", *[f"- {k}: {v or '—'}" for k, v in r["guards"].items()], ""]
+    if r.get("base_suites"):
+        out += ["## Base suites (classes with test methods that only run through subclasses)", "",
+                *[f"- `{n}` ({b['tests']} tests, `{b['file']}`): subclassed in {len(b['subclassed_in'])} file(s)"
+                  + (f": {', '.join(sorted({str(Path(x).parent) for x in b['subclassed_in']}))}" if b['subclassed_in'] else " — **never subclassed**")
+                  for n, b in sorted(r["base_suites"].items())], ""]
     if r.get("fixtures"):
         out += ["## Fixtures per conftest", "", *[f"- `{d}`: {', '.join(n) or '—'}" for d, n in sorted(r["fixtures"].items())], ""]
     return "\n".join(out)
@@ -483,12 +582,19 @@ def main() -> None:
     ap.add_argument("repo", nargs="?", default=".")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--fixtures", action="store_true", help="add the fixture table per conftest.py")
+    ap.add_argument("--scope", nargs="+", metavar="PATH", help="only report projects under (or containing) these repo-relative paths")
     args = ap.parse_args()
     root = Path(args.repo).resolve()
     files = list_files(root)
+    scope = [s.strip("/").removeprefix("./") for s in args.scope] if args.scope else None
+    bases = base_suites(root, files)
+    python = python_projects(root, files, bases)  # every project, so base-suite subclasses are counted repo-wide
+    if scope:
+        python = [p for p in python if any(p["root"] == sc or p["root"].startswith(sc + "/") or (p["root"] != "." and sc.startswith(p["root"] + "/")) for sc in scope)]
     report = {
         "repo": str(root), "branch": sh(["git", "branch", "--show-current"], root).strip() or "?", "files": len(files),
-        "python": python_projects(root, files), "node": node_projects(root, files),
+        "python": python, "node": [p for p in node_projects(root, files) if not scope or any(p["root"] in (sc, ".") or sc.startswith(p["root"] + "/") or p["root"].startswith(sc + "/") for sc in scope)],
+        "base_suites": bases,
         "stack": stack(root, files), "agent": agent_setup(root, files), "commands": commands(root, files), "ci": ci(root, files), "guards": guards(root, files),
     }
     if args.fixtures:

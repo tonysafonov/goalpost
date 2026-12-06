@@ -68,7 +68,8 @@ Not available: <names agents tend to invent>.
 ```
 
 Tags in brackets say what enforces a rule: `[hook: …]`, `[guard: <test name>]`, `[ci: <job>]`,
-`[review]`. A rule tagged `[review]` is a wish; turn it into a guard when it keeps being broken.
+`[config: --strict-markers]`, `[review]`. A rule tagged `[review]` is a wish; turn it into a guard
+when it keeps being broken.
 
 ## Updating an existing rules file
 
@@ -76,3 +77,9 @@ Keep what is true and repo-specific (fixture tables, gotchas, harness diagrams i
 is missing from the template (usually: "fix the code, not the test", the value gate, "done = output",
 enforcement tags). Propose cuts for anything generic or stale, and verify every command and fixture
 name against the code before writing it. Show the diff before saving.
+
+When everything in a rich file is true and it still runs past the ceiling, cut in this order:
+notes about other apps or packages (they belong in rules scoped to those paths), long inline lists
+that the audit can regenerate (base-suite catalogs), then diagrams. If the per-folder fixture tables
+are the bulk, split them into rules files scoped to each folder (`paths: ["apps/api/tests/payments/**"]`):
+they only load where they apply.

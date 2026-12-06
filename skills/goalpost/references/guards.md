@@ -13,8 +13,14 @@ offenders that can only shrink, so you can add a rule to a messy repo today.
   no process exits / report hooks in tests (agents have used `sys.exit(0)` to fake green), and every
   skip/xfail carries a reason.
 
+- `templates/guards/python/migrations/` — the model ↔ migration drift check for SQLAlchemy + Alembic
+  (recipe below).
+
 Put them in one folder (`tests/guards/` or the repo's equivalent), with `baselines/` beside them.
-Adopt: copy, set `TESTS_ROOT`, run once with `UPDATE_BASELINES=1`, review the baseline, commit.
+Adopt: copy, set `REPO` and `TESTS_ROOTS` (every directory whose tests the run collects or inherits,
+including the package with inherited `Base…Tests`), run once with `UPDATE_BASELINES=1`, review the
+baseline, commit it. Zero offenders → no baseline file to commit; a missing file means "no exceptions".
+Check each guard bites: add a probe file that breaks the rule, watch the guard fail, delete the probe.
 
 ## Catalog
 
@@ -28,12 +34,34 @@ Adopt: copy, set `TESTS_ROOT`, run once with `UPDATE_BASELINES=1`, review the ba
 | Bot handlers registered | every router module is included in the dispatcher | — | registry |
 | Request-session scope | each route reaches the DB session dependency at one scope | — | dependency graph |
 | Settings ↔ `.env.example` | every settings field has an example entry, and no stale keys | `env.ts` (t3-env / zod schema) ↔ `.env.example` | settings model |
-| Migrations ↔ models | `pytest-alembic` built-ins (single head, upgrade, up/down, model ↔ DDL) or `alembic check` in CI | `drizzle-kit check` + `drizzle-kit generate` produces no diff in CI | migrations |
+| Migrations ↔ models | `templates/guards/python/migrations/` (pytest-alembic: model ↔ DDL, single head) | `drizzle-kit check` + `drizzle-kit generate` produces no diff in CI | migrations |
 | Strict test config stays on | meta-test reads pytest config: `--strict-markers`, `xfail_strict` | meta-test reads vitest config: `allowOnly: false` | config |
 | Suite cost | fail tests over a time budget unless `@pytest.mark.slow(reason=…)` (pydantic-ai cost guards) | `testTimeout` per project | runtime |
 
 When the repo already has guards (e.g. a job-registry or session-scope test), keep them, give them
 baselines if they lack one, and list them in the rules file with `[guard: <test name>]`.
+
+## Migration drift (SQLAlchemy + Alembic)
+
+The suite builds its schema with `create_all`, so a model change shipped without a migration passes
+CI and breaks `alembic upgrade head` on deploy. The template upgrades an **empty** database to head
+and autogenerates against the models; any diff is a missing migration.
+
+1. Dev dependency `pytest-alembic` in **every** project whose tests run it. In a uv workspace an
+   app's `uv sync --dev` (what CI runs) installs only that app's group: check with
+   `uv sync --dev --dry-run` in each project.
+2. Copy `fixtures.py` (an empty database per test in the session's Postgres container, and the
+   `skip_test_models` filter) and `test_migrations.py`; adjust the `Base` import, the container
+   fixture name and the path to `alembic.ini`. In a monorepo the test class becomes a shared
+   `BaseMigrationTests` that each app subclasses.
+3. Patch the app's `migrations/env.py` as in `env_snippet.py`: run on
+   `config.attributes["connection"]` when it's set (for async apps it's the AsyncEngine itself), pass
+   `include_object`, skip `fileConfig`. The production path stays as it was.
+4. Run the drift test alone **and once inside the full suite**: tables that tests map onto the
+   shared `Base` only appear when those tests are collected, and that's where a missing
+   `include_object` filter shows up.
+5. Prove it bites: add a probe column to a model, expect a failure naming `op.add_column(…)`, revert.
+   If it finds real drift, don't "fix" models or migrations to get green: report the diff.
 
 ## Writing a new guard
 

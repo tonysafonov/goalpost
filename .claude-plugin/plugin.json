@@ -1,6 +1,6 @@
 {
   "name": "goalpost",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Tests that are fast, real and agent-proof: a scored audit of a repo's test setup, short agent testing rules, and enforcement (Stop hook that runs affected tests, test lock, edit watch, CI test-integrity check, ratchet guard tests).",
   "author": {
     "name": "Anton Safonov",

@@ -8,11 +8,13 @@ What it writes:
   REPO/.claude/goalpost/      kit scripts + config.json + .gitignore (state/, lock.json)
   REPO/.claude/settings.json    SessionStart, Stop, PreToolUse (lock), PostToolUse (edit watch) hooks,
                                 merged next to existing hooks; ours are recognised by the kit path
-  REPO/.github/workflows/test-integrity.yml   with --ci (not overwritten if present, unless --force)
+  REPO/.github/workflows/<--ci-name>          with --ci (default test-integrity.yml; not overwritten if present, unless --force)
 
 CONFIG.json shape (see references/harden.md):
   {"tests": [globs], "test_config": [globs],
-   "stop": {"enabled": true, "checks": [{"name", "when": [globs], "run": "cmd", "timeout": 300}]}}
+   "base": "dev",                                  # optional: the branch PRs target (local integrity runs)
+   "stop": {"enabled": true, "checks": [{"name", "when": [globs], "run": "cmd", "timeout": 300,
+                                         "kind": "tests" | "typecheck" | ..., "retry": 0}]}}
 Re-running is idempotent. Without --config an existing config.json is kept.
 """
 
@@ -37,7 +39,7 @@ def our_hooks(stop_timeout: int) -> dict:
         "SessionStart": {"matcher": "startup|resume|clear|compact", "command": PY.format("session.py"), "timeout": 10},
         "Stop": {"matcher": None, "command": PY.format("stop.py"), "timeout": stop_timeout},
         "PreToolUse": {"matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash", "command": PY.format("lock.py") + " --hook", "timeout": 10},
-        "PostToolUse": {"matcher": "Edit|Write|MultiEdit", "command": PY.format("edit_watch.py"), "timeout": 10},
+        "PostToolUse": {"matcher": "Edit|Write|MultiEdit", "command": PY.format("edit_watch.py"), "timeout": 30},
     }
 
 
@@ -74,6 +76,7 @@ def main() -> None:
     ap.add_argument("repo")
     ap.add_argument("--config", help="path to a config JSON (or inline JSON)")
     ap.add_argument("--ci", action="store_true", help="add the GitHub Actions integrity workflow")
+    ap.add_argument("--ci-name", default="test-integrity.yml", help="workflow file name (follow the repo's naming)")
     ap.add_argument("--force", action="store_true", help="overwrite an existing CI workflow")
     ap.add_argument("--uninstall", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
@@ -108,15 +111,21 @@ def main() -> None:
     for key in ("tests", "test_config", "stop"):
         if key not in cfg:
             sys.exit(f"config is missing '{key}'")
-    stop_timeout = min(600, 30 + sum(int(c.get("timeout", 300)) for c in cfg["stop"].get("checks", [])))
+    stop_timeout = min(600, 30 + sum(int(c.get("timeout", 300)) * (1 + int(c.get("retry", 0))) for c in cfg["stop"].get("checks", [])))
 
     actions.append(f"write {KIT_REL}/{{{','.join(KIT_FILES)}}}, config.json, .gitignore")
     new_settings = merge_ours(json.loads(json.dumps(settings)), stop_timeout)
     actions.append(f"merge hooks into .claude/settings.json (SessionStart, Stop timeout {stop_timeout}s, PreToolUse lock, PostToolUse edit watch)")
-    ci_dst = repo / ".github" / "workflows" / "test-integrity.yml"
+    ci_dst = repo / ".github" / "workflows" / a.ci_name
     if a.ci:
         actions.append(("overwrite " if ci_dst.exists() and a.force else "keep existing " if ci_dst.exists() else "write ") + str(ci_dst.relative_to(repo)))
     print("\n".join(f"- {x}" for x in actions))
+    print("\nhooks after the merge (existing ones are kept, in order):")
+    for event, entries in new_settings.get("hooks", {}).items():
+        for e in entries:
+            for h in e.get("hooks", []):
+                mark = "goalpost" if KIT_REL in h.get("command", "") else "existing"
+                print(f"  {event:<13} {e.get('matcher') or '—':<40} {h.get('command', '')[:70]}  ({mark})")
     print("\nconfig.json:\n" + json.dumps(cfg, indent=2))
     if a.dry_run:
         return

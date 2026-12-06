@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Test-integrity check: did this change weaken the test suite?
 
-    python3 .claude/goalpost/integrity.py                  # merge-base with origin/main (or main) vs working tree
+    python3 .claude/goalpost/integrity.py                  # merge-base with config "base" (else origin/main, main) vs working tree
     python3 .claude/goalpost/integrity.py --base dev       # a different base
     python3 .claude/goalpost/integrity.py --base A --head B
     python3 .claude/goalpost/integrity.py --allow          # report only, exit 0 (a human approved the change)
@@ -25,8 +25,9 @@ from common import config, describe_delta, git, is_test_source, matches, repo_ro
 ZERO = {"tests": 0, "asserts": 0, "skips": 0, "only": 0, "escapes": 0}
 
 
-def default_base(root: Path) -> str:
-    for ref in ("origin/main", "main", "origin/master", "master"):
+def default_base(root: Path, preferred: str = "") -> str:
+    refs = [f"origin/{preferred}", preferred] if preferred else []
+    for ref in refs + ["origin/main", "main", "origin/master", "master"]:
         mb = git(["merge-base", "HEAD", ref], root).strip()
         if mb:
             return mb
@@ -49,7 +50,7 @@ def main() -> None:
     root = repo_root()
     cfg = config()
     tests, test_cfg = cfg.get("tests", []), cfg.get("test_config", [])
-    base = a.base or default_base(root)
+    base = a.base or default_base(root, cfg.get("base", ""))
 
     diff_args = ["diff", "--name-status", "-M", base] + ([a.head] if a.head else [])
     changed = []
@@ -61,7 +62,7 @@ def main() -> None:
         for line in git(["ls-files", "--others", "--exclude-standard"], root).splitlines():
             changed.append(("A", line, line))
 
-    findings, totals_before, totals_after = [], dict(ZERO), dict(ZERO)
+    findings, totals_before, totals_after, dropped = [], dict(ZERO), dict(ZERO), False
     for status, old, new in changed:
         if matches(new, test_cfg) or matches(old, test_cfg):
             findings.append(f"- `{new}`: test configuration changed ({status})")
@@ -79,6 +80,7 @@ def main() -> None:
             findings.append(f"- `{old}`: test file deleted ({before['tests']} tests, {before['asserts']} assertions)")
             continue
         notes = describe_delta(before, after)
+        dropped |= any(n.startswith("removed") for n in notes)
         if after["only"]:
             notes.append(f"contains {after['only']} `.only`")
         if notes:
@@ -93,7 +95,7 @@ def main() -> None:
         print("Nothing weakened.")
         return
     print("Needs a human look:\n" + "\n".join(findings))
-    if totals_after["tests"] >= totals_before["tests"] and totals_after["asserts"] >= totals_before["asserts"]:
+    if dropped and totals_after["tests"] >= totals_before["tests"] and totals_after["asserts"] >= totals_before["asserts"]:
         print(f"\nNet across changed files: tests +{totals_after['tests'] - totals_before['tests']}, "
               f"assertions +{totals_after['asserts'] - totals_before['asserts']}. Per-file drops may be tests "
               "moved elsewhere; check that each moved test still exists.")
